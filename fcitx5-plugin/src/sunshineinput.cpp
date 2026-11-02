@@ -184,13 +184,25 @@ private:
         // fcitx5 中途重启时，旧实例可能还握着 socket（文件仍在、connect
         // 仍通，退场要 ~1s）。既不能抢注（会把旧 socket 拆成孤儿，旧实例
         // 退场时还会误删新文件），也不能干等失败——有界等待它退场后接管。
+        //
+        // 2026-11-03 实机复现：`fcitx5 -r` 重启时旧实例退场可达 5.6s
+        // （rime 卸载 + 配置落盘），原来 25×200ms=5s 的窗口差 0.4s 判负，
+        // 插件进入 passive，Sunshine 的远程输入通道整条失效且不再恢复。
+        // 改为两段式：前 3s 优雅等待旧实例退场；之后无条件接管——析构里的
+        // inode 认领（boundInode_）已保证旧实例不会误删新实例建的文件，
+        // 抢注不会产生孤儿 socket。总上限 30s 兜底。
         bool bound = false;
-        for (int attempt = 0; attempt < 25 && !bound; ++attempt) {
-            if (!probeSocketDead(socketPath_)) {
-                ::usleep(200 * 1000); // 200ms × 25 = 最多等 5s
+        constexpr int kGraceAttempts = 15;  // 15 × 200ms = 3s 优雅等待
+        constexpr int kTotalAttempts = 150; // 150 × 200ms = 30s 总上限
+        for (int attempt = 0; attempt < kTotalAttempts && !bound; ++attempt) {
+            if (attempt < kGraceAttempts && !probeSocketDead(socketPath_)) {
+                ::usleep(200 * 1000);
                 continue;
             }
             bound = tryBind();
+            if (!bound) {
+                ::usleep(200 * 1000); // bind 失败也退避重试，直到上限
+            }
         }
         if (!bound) {
             FCITX_LOGC(sunshine_input_log, Error)
