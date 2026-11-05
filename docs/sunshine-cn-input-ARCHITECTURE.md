@@ -44,6 +44,11 @@ Windows 版 Sunshine 没有这个问题：它走 `SendInput` 的 Unicode 事件�
 
 所以本方案只做一件事：**把文本交给输入法**，其余一概不碰。
 
+扩展是常驻进程内组件，一旦它自己失效，整条链路就静默断掉且不会自愈。
+所以「扩展一直在线」是本方案的硬约束，不是优化项：连接 fd 必须 RAII 回收、
+资源必须有上限、故障必须能自恢复、状态必须可观测。具体契约见
+[`sunshine-cn-input-IMPLEMENTATION.md` 3.1 节](sunshine-cn-input-IMPLEMENTATION.md)。
+
 ## 4. 改动范围
 
 ### 4.1 仓库布局

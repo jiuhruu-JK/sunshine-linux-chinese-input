@@ -18,9 +18,17 @@
 - 限制单条消息 1 MiB；
 - 提交前确认 `InputContext::mostRecentInputContext()` 存在且 `hasFocus()`，
   否则回 `E`，**绝不把文本发给旧焦点窗口**；
-- 监听套接字 backlog 4，连接数上限 8；
-- 扩展重启竞争：bind 前先探测旧实例是否还活着（最多等 25 × 200ms），
-  析构时按 inode 认领，只删自己建的那个 socket 文件。
+- 监听套接字 backlog 64，并发连接上限 64；
+- 每个连接的 fd 由 `ClientConn` 的析构函数 RAII 关闭，任何退出路径都不泄漏；
+- 长度头按字节累计读取（非阻塞 fd 上不用 `MSG_WAITALL`），分片到达不丢帧；
+- 1 字节回执有界重发后 `shutdown(SHUT_WR)`，主机不会白等满超时；
+- 每秒一次心跳：回收 5 秒无进展或存活超过 30 秒的半开连接、核对监听 fd
+  与 socket 文件 inode，必要时轻量重建（不阻塞事件循环、不抢别人的 socket）；
+  提交过的帧带 `committed` 标记，异常被吞也不会重复上屏；
+- fd 耗尽（EMFILE/ENFILE）时释放预留 fd 并排空积压连接，监听队列不会永久堵死；
+- 扩展重启竞争：构造期只探测一次 + 尝试一次 bind，绝不 sleep 阻塞事件循环；
+  只有明确判定 socket 已死才 unlink 重建（析构按 inode 认领，绝不抢活跃实例）；
+  接管失败进入 passive 后由每秒心跳尝试恢复，恢复延迟 <=1s。
 
 ## 2. 主机侧实现
 
@@ -120,6 +128,27 @@ KDE Plasma 6 Wayland 要求输入法进程**由 KWin 拉起**，因此社区的�
 > 再把 KWin 的 VirtualKeyboard 开关 `false → true` 翻一遍。
 > 这会打断用户正在用的输入法，删掉。
 
+### 3.1 扩展存活契约
+
+扩展常驻在 fcitx5 进程里，它一失效整条文本桥就失效，而且不会自己回来。
+实现必须满足四条：
+
+1. **资源有界**：每个客户端连接的 fd 由 `ClientConn` 析构关闭；并发连接数、
+   backlog、单帧大小都有上限；半开连接 5 秒无进展或存活满 30 秒由心跳回收。
+2. **故障可退**：任何一次 accept / recv / bind 失败都不能让监听队列停摆。
+   fd 耗尽时用预留 fd 排空积压连接；同类错误日志按秒节流，不写爆磁盘。
+3. **可自愈**：监听 fd 失效、socket 文件被误删、接管失败进入 passive，
+   都由心跳周期检查并轻量重建，不需要人工重启 fcitx5。
+4. **可观测**：`~/.local/state/sunshine-input/plugin.log` 每行都带 `fds=`
+   （进程已打开 fd 数，每 16 行采样一次）；每秒做一次心跳检查，每 30 秒
+   落一条状态快照，带连接数与累计提交/拒绝/排空计数；
+   日志 8 MiB 轮转，错误日志按秒节流。
+
+2026-11-05 的实测事故违反的是第 1 条：`dropClient()` 只从 map 里 erase，
+裸 `int fd` 没有析构关闭，连续输入后攒满 fcitx5 的 1024 个 fd 名额，
+`accept4()` 报 EMFILE，监听队列永久堵死，直到人工重启 fcitx5 才恢复。
+修复后的验收标准：数千次连接前后，fcitx5 进程的 fd 数保持不变。
+
 ## 4. 已知坑
 
 - **扩展没跑就静默回退。** 没装扩展（或 fcitx5 没起）时，文本仍走
@@ -151,6 +180,35 @@ s.sendall(struct.pack(">I", len(data)) + data)
 print(s.recv(1))   # b'K' 成功，b'E' 拒绝（没有焦点窗口）
 s.close()
 ```
+
+### 5.2.1 不抢焦点的端到端复验（已验证）
+
+KDE Wayland 下自动化注入文本会抢焦点，影响正在使用的桌面。可以改用 fcitx5
+自带的 D-Bus frontend 创建一个合成 InputContext，让扩展提交到它，再监听它自己的
+`CommitString` 信号：
+
+- 服务 `org.freedesktop.portal.Fcitx`，对象 `/inputmethod`，
+  接口 `org.fcitx.Fcitx.InputMethod1`，调用 `CreateInputContext([])`；
+- 返回的 IC 路径形如 `/org/freedesktop/portal/inputcontext/<n>`，
+  接口 `org.fcitx.Fcitx.InputContext1`；
+- 先调 `FocusIn`，再向扩展 socket 发一帧，监听 `CommitString`；
+- 收到与发送内容完全一致的文本即通过；结束时 `FocusOut` + `DestroyIC`。
+
+期望插件日志：
+
+```
+event=focus_check ... has_ic=1 has_focus=1
+event=commit ... result=K
+event=commit_result ... ok=1
+```
+
+2026-11-05 实测：58 字节中文整段提交，`CommitString` 内容完全一致，
+插件回执 `K`，fcitx5 进程 fd 数 38 → 38。
+
+同一轮混合压测：10,000 次空帧、2,000 次半开/残帧、1,001 次真实中文提交。
+插件侧统计 `accept` 与 `drop` 均为 14,175（并发流量计入），最终 `clients=0`；
+fcitx5 fd 数从 39 出发、压测中回到 39，`accept_error=0`、`fd_exhaustion=0`，
+1,001 次提交全部回 `K`。
 
 ### 5.3 端到端
 

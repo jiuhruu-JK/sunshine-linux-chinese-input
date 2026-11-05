@@ -5,6 +5,7 @@
 
 // standard includes
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -119,6 +120,10 @@ namespace input_method {
     }
 
     submit_result_e submit_to_socket(const std::filesystem::path &socket_file, std::string_view text) {
+      const auto started = std::chrono::steady_clock::now();
+      const auto elapsed_ms = [&started]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+      };
       if (text.empty()) {
         return submit_result_e::rejected;
       }
@@ -145,6 +150,13 @@ namespace input_method {
       std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
       if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
         const int error = errno;
+        // Previously ENOENT/ECONNREFUSED/EACCES returned unavailable without any log line.
+        // Record every connect failure so a fallback to the virtual keyboard is traceable.
+        BOOST_LOG(warning) << "input method: connect failed: errno="sv << error
+                           << " (" << strerror(error) << ")"
+                           << " path="sv << path << " bytes="sv << text.size()
+                           << " elapsed_ms="sv << elapsed_ms()
+                           << " result=unavailable fallback=upstream_ctrl_shift_u"sv;
         ::close(fd);
         if (error == ENOENT || error == ECONNREFUSED || error == EACCES) {
           // No extension is listening: the caller keeps the upstream text path.
@@ -156,18 +168,30 @@ namespace input_method {
 
       const auto frame = encode_frame(text);
       if (!write_all(fd, frame)) {
+        const int write_error = errno;
         ::close(fd);
         BOOST_LOG(warning) << "input method: could not send the text to the fcitx5 extension";
+        BOOST_LOG(warning) << "input method: send failed: errno="sv << write_error
+                           << " (" << strerror(write_error) << ")"
+                           << " bytes="sv << text.size() << " elapsed_ms="sv << elapsed_ms()
+                           << " result=rejected fallback=none"sv;
         return submit_result_e::rejected;
       }
 
       char reply = 0;
       const auto received = ::recv(fd, &reply, 1, 0);
+      const int recv_error = errno;
       ::close(fd);
       if (received != 1) {
         BOOST_LOG(warning) << "input method: the fcitx5 extension closed the connection without a reply";
+        BOOST_LOG(warning) << "input method: no reply: recv="sv << received
+                           << " errno="sv << recv_error << " (" << strerror(recv_error) << ")"
+                           << " bytes="sv << text.size() << " elapsed_ms="sv << elapsed_ms()
+                           << " result=rejected fallback=none"sv;
         return submit_result_e::rejected;
       }
+      BOOST_LOG(debug) << "input method: frame replied: reply="sv << static_cast<int>(reply)
+                        << " bytes="sv << text.size() << " elapsed_ms="sv << elapsed_ms();
       return parse_reply(reply);
     }
   }  // namespace detail
@@ -187,19 +211,27 @@ namespace input_method {
   void disconnect() {
     // The desktop session was never touched, so there is nothing to restore.
     session_active = false;
+    BOOST_LOG(info) << "input method: bridge session ended"sv;
   }
 
   submit_result_e submit_text(std::string_view utf8) {
     const auto result = detail::submit_to_socket(detail::socket_path(), utf8);
     switch (result) {
       case submit_result_e::submitted:
-        BOOST_LOG(debug) << "input method: text committed by the fcitx5 extension";
+        BOOST_LOG(debug) << "input method: text committed by the fcitx5 extension"sv
+                         << " bytes="sv << utf8.size() << " fallback=none"sv;
         break;
       case submit_result_e::rejected:
-        BOOST_LOG(warning) << "input method: the fcitx5 extension refused the text";
+        BOOST_LOG(warning) << "input method: the fcitx5 extension refused the text"sv
+                           << " bytes="sv << utf8.size() << " fallback=none (text dropped)"sv;
         break;
       case submit_result_e::unavailable:
-        BOOST_LOG(debug) << "input method: no fcitx5 extension, text keeps the upstream path";
+        // This is the only state that makes unicode() inject Ctrl+Shift+U code
+        // points. Keep it at warning level so a garbage-text incident is visible
+        // in the default (info) log, not only with debug logging enabled.
+        BOOST_LOG(warning) << "input method: no fcitx5 extension, text keeps the upstream path"sv
+                           << " bytes="sv << utf8.size()
+                           << " fallback=upstream_ctrl_shift_u (one code point at a time)"sv;
         break;
     }
     return result;

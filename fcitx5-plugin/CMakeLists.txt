@@ -3,7 +3,9 @@ project(sunshineinput CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_BUILD_TYPE Release)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
 include(GNUInstallDirs)
 
 find_package(Fcitx5Core REQUIRED)
@@ -13,6 +15,11 @@ find_package(Fcitx5Core REQUIRED)
 add_library(sunshineinput MODULE src/sunshineinput.cpp)
 set_target_properties(sunshineinput PROPERTIES PREFIX "lib")
 target_link_libraries(sunshineinput Fcitx5::Core)
+# 源码直接用 <fcitx-utils/...> 并调用 fcitx::now()，显式链上 Utils，
+# 避免 MODULE 在 dlopen 时因符号解析失败而加载不起来。
+if(TARGET Fcitx5::Utils)
+  target_link_libraries(sunshineinput Fcitx5::Utils)
+endif()
 target_compile_options(sunshineinput PRIVATE -Wall -Wextra)
 
 install(TARGETS sunshineinput
