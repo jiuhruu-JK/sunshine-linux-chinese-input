@@ -6,6 +6,8 @@
 
 // standard includes
 #include <array>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string_view>
 
@@ -568,13 +570,22 @@ namespace egl {
   );
 
   /**
+   * @brief Allocates storage for one plane of a render target.
+   *
+   * Called with the plane's texture bound to `GL_TEXTURE_2D`. Returns 0 on success or -1 on failure.
+   * The arguments are the plane index, its sized internal format, width and height.
+   */
+  using target_storage_fn = std::function<int(std::size_t plane, GLenum internal_format, int width, int height)>;
+
+  /**
    * @brief Creates biplanar YUV textures to render into.
    * @param width Width of the target frame.
    * @param height Height of the target frame.
    * @param format Format of the target frame.
+   * @param storage Optional allocator for the plane textures' storage. Uses `TexStorage2D` when empty.
    * @return The new RGB texture.
    */
-  std::optional<nv12_t> create_nv12_target(int width, int height, AVPixelFormat format);
+  std::optional<nv12_t> create_nv12_target(int width, int height, AVPixelFormat format, const target_storage_fn &storage = {});
 
   /**
    * @brief Create YUV444 target.
@@ -582,9 +593,10 @@ namespace egl {
    * @param width Frame or display width in pixels.
    * @param height Frame or display height in pixels.
    * @param format Pixel, audio, or protocol format being converted.
+   * @param storage Optional allocator for the plane textures' storage. Uses `TexStorage2D` when empty.
    * @return Created YUV444 target object or status.
    */
-  std::optional<yuv444_t> create_yuv444_target(int width, int height, AVPixelFormat format);
+  std::optional<yuv444_t> create_yuv444_target(int width, int height, AVPixelFormat format, const target_storage_fn &storage = {});
 
   /**
    * @brief Cursor image and hotspot metadata captured from the window system.
@@ -599,6 +611,26 @@ namespace egl {
     unsigned long serial;  ///< X11 cursor serial used to detect cursor image changes.
 
     std::vector<std::uint8_t> buffer;  ///< Cursor image pixels.
+  };
+
+  /**
+   * @brief Receiver of completion fences for GPU reads of a captured DMA-BUF.
+   *
+   * Implemented by capture backends that return buffers to their producer with explicit sync:
+   * the producer may only reuse a buffer once every read reported here has completed.
+   */
+  class read_sync_t {
+  public:
+    virtual ~read_sync_t() = default;
+
+    /**
+     * @brief Report a pending GPU read of the image's DMA-BUF.
+     *
+     * @param fence_fd sync_file descriptor that signals when the read has completed. Ownership is transferred.
+     * @return True when the backend waits for the fence. False when it cannot, in which case the
+     *         caller has to finish the read before it returns.
+     */
+    virtual bool add_read_fence(int fence_fd) = 0;
   };
 
   // Allow cursor and the underlying image to be kept together
@@ -622,6 +654,7 @@ namespace egl {
           sd.fds[fd_index] = -1;
         }
       }
+      read_sync.reset();
     }
 
     surface_descriptor_t sd;  ///< DMA-BUF surface descriptor for the captured image.
@@ -637,7 +670,43 @@ namespace egl {
     std::optional<uint64_t> seq;  ///< PipeWire frame sequence number.
     std::optional<bool> pw_damage;  ///< Whether PipeWire damage tracking should be used.
     std::optional<uint32_t> pw_flags;  ///< PipeWire frame flags reported with the buffer.
+
+    // Explicit sync: the buffer behind `sd` goes back to its producer once the image is released
+    std::weak_ptr<read_sync_t> read_sync;  ///< Set when consumers have to report their GPU reads of `sd`, see finish_reads().
   };
+
+  /**
+   * @brief Steps of reporting the GPU reads of a captured image.
+   */
+  struct read_sync_ops_t {
+    std::function<int()> export_fence;  ///< Return a sync_file fd for the commands issued so far, or -1 when that is not possible.
+    std::function<void()> finish;  ///< Block until the commands issued so far have completed.
+  };
+
+  /**
+   * @brief Report the GPU reads of a captured DMA-BUF image to its capture backend, if the image requires it.
+   *
+   * A fence for the pending work is handed to the backend when one can be exported and the
+   * backend can wait for it. Otherwise the reads are finished before returning.
+   *
+   * @param img Image whose DMA-BUF was sampled.
+   * @param ops Steps of reporting the reads.
+   */
+  void finish_reads(const img_descriptor_t &img, const read_sync_ops_t &ops);
+
+  /**
+   * @brief Report the GL reads of a captured DMA-BUF image to its capture backend, if the image requires it.
+   *
+   * Capture backends using explicit sync return the buffer to its producer when the image is
+   * released, so the producer has to know when the GPU work sampling it completes. Call this
+   * after the last draw call reading the image, with the GL context that issued it current.
+   *
+   * With EGL_ANDROID_native_fence_sync the call does not wait for the GPU.
+   *
+   * @param display EGL display of the current context.
+   * @param img Image whose DMA-BUF was sampled.
+   */
+  void finish_reads(EGLDisplay display, const img_descriptor_t &img);
 
   /**
    * @brief EGL/OpenGL scaler and colorspace conversion pipeline.

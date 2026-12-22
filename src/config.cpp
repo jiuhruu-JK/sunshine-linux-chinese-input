@@ -5,6 +5,8 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -28,6 +30,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "rtsp.h"
+#include "sunshine/update_defaults.h"
 #include "utility.h"
 
 #ifdef _WIN32
@@ -48,7 +51,7 @@
   #include <ffnvcodec/nvEncodeAPI.h>
 #endif
 
-#if (defined(linux) || defined(__FreeBSD__)) && !defined(DOXYGEN)
+#if defined(SUNSHINE_BUILD_VAAPI) && !defined(DOXYGEN)
   // For VAAPI rate control types
   #include <va/va.h>
 #endif
@@ -419,7 +422,7 @@ namespace config {
   }  // namespace qsv
 
   namespace vaapi {
-#if !(defined(linux) || defined(__FreeBSD__)) || defined(DOXYGEN)
+#if !defined(SUNSHINE_BUILD_VAAPI) || defined(DOXYGEN)
     constexpr int VA_RC_CBR = 0x00000002;  ///< CBR rate control
     constexpr int VA_RC_VBR = 0x00000004;  ///< VBR rate control
     constexpr int VA_RC_CQP = 0x00000010;  ///< CQP rate control
@@ -530,34 +533,6 @@ namespace config {
       }
 
       return -1;
-    }
-
-    /**
-     * @brief Parse whether VideoToolbox software encoding is allowed.
-     *
-     * @param software Whether the software encoder path is being configured.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
-     */
-    int allow_software_from_view(const std::string_view &software) {
-      if (software == "allowed"sv || software == "forced") {
-        return 1;
-      }
-
-      return 0;
-    }
-
-    /**
-     * @brief Parse whether VideoToolbox software encoding is forced.
-     *
-     * @param software Whether the software encoder path is being configured.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
-     */
-    int force_software_from_view(const std::string_view &software) {
-      if (software == "forced") {
-        return 1;
-      }
-
-      return 0;
     }
 
     /**
@@ -739,8 +714,13 @@ namespace config {
 
     0,  // hevc_mode
     0,  // av1_mode
+    0,  // mpeg2_mode
+    0,  // h263p_mode
 
     2,  // min_threads
+
+    0,  // max_stream_width
+    0,  // max_stream_height
     {
       "superfast"s,  // preset
       "zerolatency"s,  // tune
@@ -777,8 +757,6 @@ namespace config {
     },  // amd
 
     {
-      0,
-      0,
       1,
       -1,
     },  // vt
@@ -799,6 +777,7 @@ namespace config {
 
     {},  // capture
     false,  // fp16_sdr_gamma_encoded
+    false,  // kms_vblank_capture
     {},  // encoder
     {},  // adapter_name
     {},  // output_name
@@ -844,6 +823,7 @@ namespace config {
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
     0,  // packetsize
+    true,  // dscp_tagging
   };
 
   /**
@@ -889,6 +869,21 @@ namespace config {
     true,  // native pen/touch support
   };
 
+  sunshine_t::updates_t::updates_t():
+      source(update_defaults::source),
+      check_command(update_defaults::check_command) {
+  }
+
+  std::string sunshine_t::updates_t::enabled_command() const {
+    if (!command_enabled) {
+      return {};
+    }
+    if (!command.empty()) {
+      return command;
+    }
+    return source == update_defaults::source ? update_defaults::command : std::string {};
+  }
+
   /**
    * @brief Default top-level Sunshine configuration values used before file and CLI overrides.
    */
@@ -907,9 +902,11 @@ namespace config {
     {},  // Bind address
     platf::appdata().string() + "/sunshine.log",  // log file
     false,  // notify_pre_releases
+    {},  // updates
     true,  // system_tray
     {},  // prep commands
     {},  // csrf_allowed_origins
+    {},  // web_ui_base_path
   };
 
   /**
@@ -1327,13 +1324,13 @@ namespace config {
   }
 
   /**
-   * @brief Convert common textual boolean forms to a boolean value.
+   * @brief Accept only a complete affirmative word or the single digit 1, ignoring case.
    *
    * @param boolean Configuration string to classify as enabled or disabled.
    * @return True when the tested parser condition is met.
    */
-  bool to_bool(std::string &boolean) {
-    std::for_each(std::begin(boolean), std::end(boolean), [](char ch) {
+  bool is_explicitly_enabled(std::string &boolean) {
+    std::transform(std::begin(boolean), std::end(boolean), std::begin(boolean), [](unsigned char ch) {
       return (char) std::tolower(ch);
     });
 
@@ -1342,7 +1339,7 @@ namespace config {
            boolean == "enable"sv ||
            boolean == "enabled"sv ||
            boolean == "on"sv ||
-           (std::find(std::begin(boolean), std::end(boolean), '1') != std::end(boolean));
+           boolean == "1"sv;
   }
 
   /**
@@ -1360,7 +1357,8 @@ namespace config {
       return;
     }
 
-    destination = to_bool(tmp);
+    // Preserve the legacy numeric shorthand for existing settings.
+    destination = tmp.contains('1') || is_explicitly_enabled(tmp);
   }
 
   /**
@@ -1618,6 +1616,106 @@ namespace config {
     }
   }
 
+  std::optional<std::string> normalize_web_ui_base_path(const std::string_view value) {
+    constexpr std::size_t max_length = 256;
+    constexpr std::array server_prefixes {"api"sv, "assets"sv, "images"sv};
+
+    if (value.empty() || value == "/"sv) {
+      return std::string {};
+    }
+    if (value.size() > max_length || value.front() != '/') {
+      return std::nullopt;
+    }
+
+    auto path = value.substr(1);
+    if (path.ends_with('/')) {
+      path.remove_suffix(1);
+    }
+
+    const auto is_allowed = [](const char ch) {
+      return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~';
+    };
+
+    std::string normalized;
+    std::size_t start = 0;
+    while (start <= path.size()) {
+      const auto end = std::min(path.find('/', start), path.size());
+      const auto segment = path.substr(start, end - start);
+      if (segment.empty() || segment == "."sv || segment == ".."sv || !std::ranges::all_of(segment, is_allowed)) {
+        return std::nullopt;
+      }
+      if (normalized.empty() && std::ranges::find(server_prefixes, segment) != server_prefixes.end()) {
+        return std::nullopt;
+      }
+
+      normalized += '/';
+      normalized += segment;
+      start = end + 1;
+    }
+
+    // The direct Web UI's Logout action navigates to "/logout", which a mount at that exact path would take over
+    if (normalized == "/logout"sv) {
+      return std::nullopt;
+    }
+    return normalized;
+  }
+
+  bool cap_stream_resolution(int &width, int &height) {
+    if (video.max_stream_width <= 0 || video.max_stream_height <= 0 || width <= 0 || height <= 0 || (width <= video.max_stream_width && height <= video.max_stream_height)) {
+      return false;
+    }
+
+    // Scale by whichever dimension is further over its limit, in integer math so that dimension
+    // lands exactly on the cap.
+    const std::int64_t w = width;
+    const std::int64_t h = height;
+    const bool width_limited = w * video.max_stream_height >= h * video.max_stream_width;
+    const auto scaled_width = width_limited ? video.max_stream_width : static_cast<int>(w * video.max_stream_height / h);
+    const auto scaled_height = width_limited ? static_cast<int>(h * video.max_stream_width / w) : video.max_stream_height;
+    // Encoders and decoders expect even dimensions
+    const int capped_width = std::max(2, scaled_width & ~1);
+    const int capped_height = std::max(2, scaled_height & ~1);
+    BOOST_LOG(info) << "Capping stream resolution: "sv << width << 'x' << height
+                    << " -> "sv << capped_width << 'x' << capped_height;
+    width = capped_width;
+    height = capped_height;
+    return true;
+  }
+
+  /**
+   * @brief Parse a `<width>x<height>` resolution string.
+   *
+   * @param value Resolution text such as `2560x1440`.
+   * @param width Parsed width, written only on success.
+   * @param height Parsed height, written only on success.
+   * @return `true` when both dimensions are at least 2, the smallest even size the cap can produce.
+   */
+  bool parse_stream_resolution(const std::string_view &value, int &width, int &height) {
+    const auto separator = value.find('x');
+    if (separator == std::string::npos) {
+      return false;
+    }
+
+    const auto *const begin = value.data();
+    const auto *const end = begin + value.size();
+
+    int parsed_width = 0;
+    const auto [width_end, width_ec] = std::from_chars(begin, begin + separator, parsed_width);
+    if (width_ec != std::errc {} || width_end != begin + separator || parsed_width < 2) {
+      return false;
+    }
+
+    int parsed_height = 0;
+    const auto [height_end, height_ec] = std::from_chars(begin + separator + 1, end, parsed_height);
+    if (height_ec != std::errc {} || height_end != end || parsed_height < 2) {
+      return false;
+    }
+
+    width = parsed_width;
+    height = parsed_height;
+    return true;
+  }
+
   /**
    * @brief Apply parsed configuration entries to the global runtime configuration.
    *
@@ -1629,7 +1727,16 @@ namespace config {
     int_f(vars, "qp", video.qp);
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
+    int_between_f(vars, "mpeg2_mode", video.mpeg2_mode, {0, 2});
+    int_between_f(vars, "h263p_mode", video.h263p_mode, {0, 2});
     int_f(vars, "min_threads", video.min_threads);
+
+    std::string max_stream_resolution;
+    string_f(vars, "max_stream_resolution", max_stream_resolution);
+    if (!max_stream_resolution.empty() && !parse_stream_resolution(max_stream_resolution, video.max_stream_width, video.max_stream_height)) {
+      BOOST_LOG(warning) << "max_stream_resolution must be formatted as <width>x<height>, e.g. 2560x1440: "sv << max_stream_resolution;
+    }
+
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
       video.sw.svtav1_preset = sw::svtav1_preset_from_view(video.sw.sw_preset);
@@ -1697,8 +1804,6 @@ namespace config {
     }
 
     int_f(vars, "vt_coder", video.vt.vt_coder, vt::coder_from_view);
-    int_f(vars, "vt_software", video.vt.vt_allow_sw, vt::allow_software_from_view);
-    int_f(vars, "vt_software", video.vt.vt_require_sw, vt::force_software_from_view);
     int_f(vars, "vt_realtime", video.vt.vt_realtime, vt::rt_from_view);
 
     std::string vaapi_quality;
@@ -1728,6 +1833,7 @@ namespace config {
 
     string_f(vars, "capture", video.capture);
     bool_f(vars, "fp16_sdr_gamma_encoded", video.fp16_sdr_gamma_encoded);
+    bool_f(vars, "kms_vblank_capture", video.kms_vblank_capture);
     string_f(vars, "encoder", video.encoder);
     string_f(vars, "adapter_name", video.adapter_name);
     string_f(vars, "output_name", video.output_name);
@@ -1802,6 +1908,16 @@ namespace config {
       BOOST_LOG(warning) << "Please refer to: https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2configuration.html#csrf_allowed_origins"sv;
     }
 
+    std::string web_ui_base_path;
+    string_f(vars, "web_ui_base_path", web_ui_base_path);
+    if (auto normalized = normalize_web_ui_base_path(web_ui_base_path)) {
+      sunshine.web_ui_base_path = std::move(*normalized);
+    } else {
+      sunshine.web_ui_base_path.clear();
+      BOOST_LOG(warning) << "Invalid 'web_ui_base_path' rejected, serving the Web UI from the root: "sv << web_ui_base_path;
+      BOOST_LOG(warning) << "Please refer to: https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2configuration.html#web_ui_base_path"sv;
+    }
+
     int to = -1;
     int_between_f(vars, "ping_timeout", to, {-1, std::numeric_limits<int>::max()});
     if (to != -1) {
@@ -1811,6 +1927,7 @@ namespace config {
     int_between_f(vars, "lan_encryption_mode", stream.lan_encryption_mode, {0, 2});
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, {0, 2});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
+    bool_f(vars, "dscp_tagging", stream.dscp_tagging);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__
@@ -1885,7 +2002,17 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
 
-    bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
+    // Both flags can affect which release gets installed. Keep legacy numeric shorthand out of update decisions.
+    const auto update_flag = [](std::string &value) {
+      value.erase(value.find_last_not_of(" \t") + 1);
+      return is_explicitly_enabled(value);
+    };
+    generic_f(vars, "notify_pre_releases", sunshine.notify_pre_releases, update_flag);
+    string_f(vars, "update_source", sunshine.updates.source);
+    string_f(vars, "update_check_command", sunshine.updates.check_command);
+    int_between_f(vars, "update_check_interval", sunshine.updates.interval, {0, 8760});
+    generic_f(vars, "update_command_enabled", sunshine.updates.command_enabled, update_flag);
+    string_f(vars, "update_command", sunshine.updates.command);
     bool_f(vars, "system_tray", sunshine.system_tray);
 
     int port = sunshine.port;
@@ -2023,7 +2150,7 @@ namespace config {
           return -1;
         }
       } else {
-        auto line_end = line + strlen(line);
+        auto line_end = line + strlen(line);  // NOSONAR(cpp:S5813): Every argv entry is a null-terminated string.
 
         auto pos = std::find(line, line_end, '=');
         if (pos == line_end) {

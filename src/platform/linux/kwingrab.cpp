@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 // lib includes
 #include <lizardbyte/common/env.h>
@@ -370,7 +371,7 @@ namespace kwin {
         sorted_outputs.emplace_back(output_parameter);
       }
       std::ranges::sort(sorted_outputs, [](const auto &a, const auto &b) {
-        return a->order < b->order || a->pos_x < b->pos_x || a->pos_y < b->pos_y;
+        return std::tie(a->order, a->pos_x, a->pos_y) < std::tie(b->order, b->pos_x, b->pos_y);
       });
       std::vector<std::string> output_names;
       for (const auto &output_parameter : sorted_outputs) {
@@ -689,6 +690,7 @@ namespace kwin {
         out_pipewire_node = screencast->out_node_id;
         out_pipewire_objectserial = screencast->out_objectserial;
         // Set/update basic stream parameters on display_t
+        this->output_name = screencast->out_params->name;
         this->offset_x = screencast->out_params->pos_x;
         this->offset_y = screencast->out_params->pos_y;
         this->width = screencast->out_params->width;

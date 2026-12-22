@@ -18,6 +18,9 @@
 #include <string_view>
 #include <utility>
 
+// lib includes
+#include <lizardbyte/common/env.h>
+
 // local includes
 #include "src/config.h"
 #include "src/logging.h"
@@ -63,6 +66,8 @@ namespace platf::virtualhid {
       std::string_view name;  ///< Sunshine config value.
       lvh::GamepadProfileKind kind;  ///< libvirtualhid profile kind.
       lvh::DeviceProfile (*profile)();  ///< Profile factory.
+      std::uint8_t family = LI_CTYPE_UNKNOWN;  ///< Legacy family compatible with this profile.
+      gamepad_model_t model = gamepad_model_t::unspecified;  ///< Negotiated model matched by this profile.
     };
 
     /**
@@ -70,12 +75,12 @@ namespace platf::virtualhid {
      */
     constexpr std::array gamepad_profiles {
       gamepad_profile_t {"generic", lvh::GamepadProfileKind::generic, lvh::profiles::generic_gamepad},
-      gamepad_profile_t {"x360", lvh::GamepadProfileKind::xbox_360, lvh::profiles::xbox_360},
-      gamepad_profile_t {"xone", lvh::GamepadProfileKind::xbox_one, lvh::profiles::xbox_one},
-      gamepad_profile_t {"xseries", lvh::GamepadProfileKind::xbox_series, lvh::profiles::xbox_series},
-      gamepad_profile_t {"ds4", lvh::GamepadProfileKind::dualshock4, lvh::profiles::dualshock4},
-      gamepad_profile_t {"ds5", lvh::GamepadProfileKind::dualsense, lvh::profiles::dualsense},
-      gamepad_profile_t {"switch", lvh::GamepadProfileKind::switch_pro, lvh::profiles::switch_pro},
+      gamepad_profile_t {"x360", lvh::GamepadProfileKind::xbox_360, lvh::profiles::xbox_360, LI_CTYPE_XBOX, gamepad_model_t::xbox_360},
+      gamepad_profile_t {"xone", lvh::GamepadProfileKind::xbox_one, lvh::profiles::xbox_one, LI_CTYPE_XBOX, gamepad_model_t::xbox_one},
+      gamepad_profile_t {"xseries", lvh::GamepadProfileKind::xbox_series, lvh::profiles::xbox_series, LI_CTYPE_XBOX, gamepad_model_t::xbox_series},
+      gamepad_profile_t {"ds4", lvh::GamepadProfileKind::dualshock4, lvh::profiles::dualshock4, LI_CTYPE_PS, gamepad_model_t::dualshock4},
+      gamepad_profile_t {"ds5", lvh::GamepadProfileKind::dualsense, lvh::profiles::dualsense, LI_CTYPE_PS, gamepad_model_t::dualsense},
+      gamepad_profile_t {"switch", lvh::GamepadProfileKind::switch_pro, lvh::profiles::switch_pro, LI_CTYPE_NINTENDO, gamepad_model_t::switch_pro},
     };
 
     void log_failure(std::string_view operation, const lvh::OperationStatus &status) {
@@ -105,6 +110,15 @@ namespace platf::virtualhid {
           BOOST_LOG(error) << "[libvirtualhid] "sv << message;
           break;
       }
+    }
+
+    /**
+     * @brief Scope a libvirtualhid profile name to the target seat.
+     *
+     * @param profile Profile whose advertised device name is updated.
+     */
+    void apply_target_seat(lvh::DeviceProfile &profile) {
+      profile.name = device_name_for_seat(profile.name, target_seat());
     }
 
     /**
@@ -184,36 +198,6 @@ namespace platf::virtualhid {
       }
 
       return gamepad_profiles[3];  // Xbox Series.
-    }
-
-    const gamepad_profile_t &profile_for_metadata(const gamepad_arrival_t &metadata) {
-      if (config::input.gamepad != "auto"sv) {
-        return profile_for_name(config::input.gamepad);
-      }
-
-      if (metadata.type == LI_CTYPE_PS) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("ds5"sv);
-      }
-      if (metadata.type == LI_CTYPE_NINTENDO) {
-        BOOST_LOG(info) << "Gamepad will be Nintendo Switch Pro controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("switch"sv);
-      }
-      if (metadata.type == LI_CTYPE_XBOX) {
-        BOOST_LOG(info) << "Gamepad will be Xbox Series controller (auto-selected by client-reported type)"sv;
-        return profile_for_name("xseries"sv);
-      }
-      if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by motion sensor presence)"sv;
-        return profile_for_name("ds5"sv);
-      }
-      if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-        BOOST_LOG(info) << "Gamepad will be DualSense controller (auto-selected by touchpad presence)"sv;
-        return profile_for_name("ds5"sv);
-      }
-
-      BOOST_LOG(info) << "Gamepad will be Xbox Series controller (default)"sv;
-      return profile_for_name("xseries"sv);
     }
 
     std::string random_private_mac() {
@@ -371,6 +355,7 @@ namespace platf::virtualhid {
         .offset_y = touch_port.offset_y,
         .width = touch_port.width,
         .height = touch_port.height,
+        .output_name = touch_port.output_name,
       };
     }
 
@@ -521,21 +506,38 @@ namespace platf::virtualhid {
       runtime {create_runtime(backend)} {
     if (!runtime) {
       BOOST_LOG(warning) << "Unable to create libvirtualhid runtime"sv;
+    }
+  }
+
+  void input_context_t::start_stream() {
+    ++active_streams;
+    if (active_streams == 1) {
+      refresh_keyboard();
+      refresh_mouse();
+    }
+  }
+
+  void input_context_t::stop_stream() {
+    if (active_streams == 0) {
       return;
     }
 
-    refresh_keyboard();
-    refresh_mouse();
+    --active_streams;
+    if (active_streams == 0) {
+      keyboard.reset();
+      mouse.reset();
+    }
   }
 
   void input_context_t::refresh_keyboard() {
     keyboard.reset();
-    if (!runtime || !runtime->capabilities().supports_keyboard) {
+    if (active_streams == 0 || !config::input.keyboard || !runtime || !runtime->capabilities().supports_keyboard) {
       return;
     }
 
     lvh::CreateKeyboardOptions options;
     options.profile = lvh::profiles::keyboard();
+    apply_target_seat(options.profile);
     options.stable_id = "sunshine-keyboard";
     auto created = runtime->create_keyboard(options);
     if (created) {
@@ -553,12 +555,13 @@ namespace platf::virtualhid {
     mouse.reset();
     mouse_desktop = desktop;
     mouse_viewport = viewport;
-    if (!runtime || !runtime->capabilities().supports_mouse) {
+    if (active_streams == 0 || !config::input.mouse || !runtime || !runtime->capabilities().supports_mouse) {
       return;
     }
 
     lvh::CreateMouseOptions options;
     options.profile = lvh::profiles::mouse();
+    apply_target_seat(options.profile);
     options.stable_id = "sunshine-mouse";
     options.desktop = desktop;
     options.viewport = viewport;
@@ -589,6 +592,7 @@ namespace platf::virtualhid {
     if (capabilities.supports_touchscreen) {
       lvh::CreateTouchscreenOptions options;
       options.profile = lvh::profiles::touchscreen();
+      apply_target_seat(options.profile);
       options.stable_id = "sunshine-touchscreen";
       auto created = global->runtime->create_touchscreen(options);
       if (created) {
@@ -600,6 +604,7 @@ namespace platf::virtualhid {
     if (capabilities.supports_pen_tablet) {
       lvh::CreatePenTabletOptions options;
       options.profile = lvh::profiles::pen_tablet();
+      apply_target_seat(options.profile);
       options.stable_id = "sunshine-pen-tablet";
       auto created = global->runtime->create_pen_tablet(options);
       if (created) {
@@ -676,6 +681,39 @@ namespace platf::virtualhid {
            (!capabilities.requires_installed_driver || virtualhid_licensed);
   }
 
+  std::string_view select_gamepad_profile(
+    const gamepad_arrival_t &metadata,
+    std::string_view configured_gamepad,
+    bool motion_as_ds4,
+    bool touchpad_as_ds4
+  ) {
+    if (configured_gamepad != "auto"sv) {
+      return profile_for_name(configured_gamepad).name;
+    }
+
+    const auto match = std::ranges::find_if(gamepad_profiles, [&metadata](const gamepad_profile_t &profile) {
+      return metadata.model != gamepad_model_t::unspecified && metadata.model == profile.model && metadata.type == profile.family;
+    });
+    if (match != gamepad_profiles.end()) {
+      return match->name;
+    }
+
+    switch (metadata.type) {
+      case LI_CTYPE_PS:
+        return "ds5"sv;
+      case LI_CTYPE_NINTENDO:
+        return "switch"sv;
+      case LI_CTYPE_XBOX:
+        return "xseries"sv;
+      default:
+        break;
+    }
+    if ((motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) || (touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD))) {
+      return "ds5"sv;
+    }
+    return "xseries"sv;
+  }
+
   bool should_try_vigembus_fallback(
     const std::string_view configured_gamepad,
     const bool virtualhid_selected,
@@ -701,19 +739,31 @@ namespace platf::virtualhid {
       return -1;
     }
 
-    const auto &selection = profile_for_metadata(metadata);
-    auto profile = selection.profile();
-    profile.name = std::format("Sunshine {}", profile.name);
-    if (config::input.gamepad != "auto"sv) {
-      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name << " (manual selection)"sv;
-    } else {
-      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name;
-    }
+    const auto select_profile = [](const gamepad_arrival_t &arrival) {
+      return select_gamepad_profile(arrival, config::input.gamepad, config::input.motion_as_ds4, config::input.touchpad_as_ds4);
+    };
+    const auto create_profile = [&](std::string_view selection) {
+      auto profile = profile_for_name(selection).profile();
+      profile.name = std::format("Sunshine {}", profile.name);
+      apply_target_seat(profile);
+      BOOST_LOG(info) << "Gamepad "sv << id.globalIndex << " will be "sv << profile.name
+                      << (config::input.gamepad == "auto"sv ? ""sv : " (manual selection)"sv);
 
-    lvh::CreateGamepadOptions options;
-    options.profile = profile;
-    options.metadata = gamepad_metadata(id, metadata, profile);
-    auto created = lvh::GamepadStateAdapter::create(*context.runtime, options);
+      lvh::CreateGamepadOptions options;
+      options.profile = profile;
+      options.metadata = gamepad_metadata(id, metadata, profile);
+      return lvh::GamepadStateAdapter::create(*context.runtime, options);
+    };
+    const auto selected = select_profile(metadata);
+    auto created = create_profile(selected);
+    if (!created && metadata.model != gamepad_model_t::unspecified && config::input.gamepad == "auto"sv) {
+      auto family_metadata = metadata;
+      family_metadata.model = gamepad_model_t::unspecified;
+      if (const auto fallback = select_profile(family_metadata); fallback != selected) {
+        log_failure("create matched libvirtualhid gamepad, retrying with family profile"sv, created.status);
+        created = create_profile(fallback);
+      }
+    }
     if (!created) {
       log_failure("create libvirtualhid gamepad"sv, created.status);
       return -1;
@@ -954,6 +1004,14 @@ namespace platf::virtualhid {
     }
   }
 
+  void client_context_t::cancel_pointers(const touch_port_t &touch_port) {
+    cancel_all_touches(*this);
+    const bool pen_active = pen && pen->submit_count() > 0 && pen->last_submitted_tool().transition == lvh::PointerTransition::update;
+    if (pen_active || !pressed_pen_buttons.empty()) {
+      pen_update(*this, touch_port, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
+    }
+  }
+
   void touch_update(client_context_t &context, const touch_port_t &touch_port, const touch_input_t &touch) {
     if (!context.touch) {
       return;
@@ -1096,6 +1154,18 @@ namespace platf::virtualhid {
     const auto profile = profile_for_name(config::input.gamepad).profile();
     const auto &support = lvh::gamepad_profile_support(profile);
     return support.supports_touchpad || support.supports_motion;
+  }
+
+  std::string target_seat() {
+    return lizardbyte::common::get_env("XDG_SEAT");
+  }
+
+  std::string device_name_for_seat(std::string_view base_name, std::string_view seat) {
+    if (seat.empty() || seat == "seat0"sv) {
+      return std::string {base_name};
+    }
+
+    return std::format("{} ({})", base_name, seat);
   }
 
 }  // namespace platf::virtualhid

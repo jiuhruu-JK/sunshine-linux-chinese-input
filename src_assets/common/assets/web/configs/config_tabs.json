@@ -8,6 +8,11 @@
       "min_log_level": 2,
       "global_prep_cmd": [],
       "notify_pre_releases": "disabled",
+      "update_source": "github",
+      "update_check_command": "",
+      "update_check_interval": 0,
+      "update_command_enabled": "disabled",
+      "update_command": "",
       "system_tray": "enabled"
     }
   },
@@ -60,6 +65,7 @@
         "refresh_rate_only": []
       },
       "max_bitrate": 0,
+      "max_stream_resolution": "",
       "minimum_fps_target": 0
     }
   },
@@ -73,11 +79,13 @@
       "port": 47989,
       "origin_web_ui_allowed": "lan",
       "csrf_allowed_origins": "",
+      "web_ui_base_path": "",
       "external_ip": "",
       "lan_encryption_mode": 0,
       "wan_encryption_mode": 1,
       "ping_timeout": 10000,
-      "packetsize": 0
+      "packetsize": 0,
+      "dscp_tagging": "enabled"
     }
   },
   {
@@ -101,8 +109,11 @@
       "min_threads": 2,
       "hevc_mode": 0,
       "av1_mode": 0,
+      "mpeg2_mode": 0,
+      "h263p_mode": 0,
       "capture": "",
       "fp16_sdr_gamma_encoded": "disabled",
+      "kms_vblank_capture": "disabled",
       "encoder": ""
     }
   },
@@ -149,7 +160,6 @@
     "nameKey": "config.category_videotoolbox_encoder",
     "options": {
       "vt_coder": "auto",
-      "vt_software": "auto",
       "vt_realtime": "enabled"
     }
   },

@@ -222,8 +222,7 @@ namespace crypto {
         EVP_CIPHER_CTX_reset(decrypt_ctx.get());
       });
 
-      // Gen 7 servers use 128-bit AES ECB
-      if (EVP_DecryptInit_ex(decrypt_ctx.get(), EVP_aes_128_ecb(), nullptr, key.data(), nullptr) != 1) {
+      if (EVP_DecryptInit_ex(decrypt_ctx.get(), EVP_aes_128_ecb(), nullptr, key.data(), nullptr) != 1) {  // NOSONAR(cpp:S5542): GameStream Gen 7 pairing requires AES-128-ECB on the wire.
         return -1;
       }
 
@@ -250,8 +249,7 @@ namespace crypto {
         EVP_CIPHER_CTX_reset(encrypt_ctx.get());
       });
 
-      // Gen 7 servers use 128-bit AES ECB
-      if (EVP_EncryptInit_ex(encrypt_ctx.get(), EVP_aes_128_ecb(), nullptr, key.data(), nullptr) != 1) {
+      if (EVP_EncryptInit_ex(encrypt_ctx.get(), EVP_aes_128_ecb(), nullptr, key.data(), nullptr) != 1) {  // NOSONAR(cpp:S5542): GameStream Gen 7 pairing requires AES-128-ECB on the wire.
         return -1;
       }
 
@@ -405,9 +403,15 @@ namespace crypto {
     const ASN1_BIT_STRING *asn1 = nullptr;
     X509_get0_signature(&asn1, nullptr, x.get());
 
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    const auto length = ASN1_STRING_get_length(asn1);
+#else
+    const auto length = static_cast<std::size_t>(ASN1_STRING_length(asn1));
+#endif
+
     return {
       reinterpret_cast<const char *>(ASN1_STRING_get0_data(asn1)),
-      static_cast<std::size_t>(ASN1_STRING_length(asn1))
+      length
     };
   }
 

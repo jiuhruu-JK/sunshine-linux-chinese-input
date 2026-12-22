@@ -59,6 +59,7 @@
 #include "platform/permissions.h"
 #include "process.h"
 #include "rtsp.h"
+#include "sunshine/update_defaults.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -622,6 +623,80 @@ namespace confighttp {
     response->write(code, tree.dump(), headers);
   }
 
+  std::string_view web_ui_base_path_of(const std::string_view request_path) {
+    const std::string_view base_path = config::sunshine.web_ui_base_path;
+    if (base_path.empty() || !request_path.starts_with(base_path)) {
+      return {};
+    }
+    if (request_path.size() == base_path.size() || request_path[base_path.size()] == '/') {
+      return base_path;
+    }
+    return {};
+  }
+
+  std::string_view strip_web_ui_base_path(const std::string_view request_path) {
+    const auto relative_path = request_path.substr(web_ui_base_path_of(request_path).size());
+    return relative_path.empty() ? "/"sv : relative_path;
+  }
+
+  std::string web_ui_route(const std::string_view pattern) {
+    const std::string_view base_path = config::sunshine.web_ui_base_path;
+    if (base_path.empty() || !pattern.starts_with("^/"sv)) {
+      return std::string {pattern};
+    }
+
+    // normalize_web_ui_base_path() only accepts letters, digits and "-._~/", so '.' is the only regex metacharacter
+    std::string escaped;
+    for (const char ch : base_path) {
+      if (ch == '.') {
+        escaped += '\\';
+      }
+      escaped += ch;
+    }
+    // Either consume the base path, or require that the request is not under it. A request under the base path is
+    // thus dispatched by its path relative to the base path only, even when that whole path also matches the route
+    // directly, such as "/welcome/" for the "^/welcome/?$" route with the base path "/welcome".
+    return std::format("^(?:{0}|(?!{0}(?:/|$))){1}", escaped, pattern.substr(1));
+  }
+
+  std::string web_ui_page_content(std::string content, const std::string_view base_path) {
+    constexpr auto root_base_element = R"(<base href="/" />)"sv;
+    if (base_path.empty()) {
+      return content;
+    }
+
+    const auto position = content.find(root_base_element);
+    if (position == std::string::npos) {
+      BOOST_LOG(warning) << "Web UI: the entry document has no root base element, so web_ui_base_path cannot be applied"sv;
+      return content;
+    }
+
+    std::string href;
+    for (const char ch : std::format("{}/", base_path)) {
+      switch (ch) {
+        case '&':
+          href += "&amp;";
+          break;
+        case '<':
+          href += "&lt;";
+          break;
+        case '>':
+          href += "&gt;";
+          break;
+        case '"':
+          href += "&quot;";
+          break;
+        case '\'':
+          href += "&#39;";
+          break;
+        default:
+          href += ch;
+      }
+    }
+    content.replace(position, root_base_element.size(), std::format(R"(<base href="{}" />)", href));
+    return content;
+  }
+
   /**
    * @brief Send a redirect response.
    * @param response The HTTP response object.
@@ -631,8 +706,9 @@ namespace confighttp {
   void send_redirect(const resp_https_t &response, const req_https_t &request, const char *path) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
     BOOST_LOG(info) << "Web UI: ["sv << address << "] -- not authorized"sv;
+    const auto location = std::format("{}{}", web_ui_base_path_of(request->path), path);
     const SimpleWeb::CaseInsensitiveMultimap headers {
-      {"Location", path},
+      {"Location", location},
       {"X-Frame-Options", "DENY"},
       {"Content-Security-Policy", "frame-ancestors 'none';"}
     };
@@ -937,7 +1013,7 @@ namespace confighttp {
 
     print_req(request);
 
-    const std::string content = file_handler::read_file(WEB_DIR "index.html");
+    const std::string content = web_ui_page_content(file_handler::read_file(WEB_DIR "index.html"), web_ui_base_path_of(request->path));
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "text/html; charset=utf-8");
 
@@ -949,7 +1025,7 @@ namespace confighttp {
   }
 
   void getFallbackPage(const resp_https_t &response, const req_https_t &request) {
-    const std::string_view path = request->path;
+    const std::string_view path = strip_web_ui_base_path(request->path);
     const auto has_server_prefix = [path](const std::string_view prefix) {
       return path == prefix || (path.starts_with(prefix) && path.length() > prefix.length() && path[prefix.length()] == '/');
     };
@@ -1020,7 +1096,7 @@ namespace confighttp {
     fs::path nodeModulesPath(webDirPath / "assets");
 
     // .relative_path is needed to shed any leading slash that might exist in the request path
-    auto filePath = fs::weakly_canonical(webDirPath / fs::path(request->path).relative_path());
+    auto filePath = fs::weakly_canonical(webDirPath / fs::path(strip_web_ui_base_path(request->path)).relative_path());
 
     // Don't do anything if the file does not exist or is outside the assets directory
     if (!isChildPath(filePath, nodeModulesPath)) {
@@ -1135,6 +1211,103 @@ namespace confighttp {
   }
 
   /**
+   * @brief Remove object members whose values are JSON null.
+   *
+   * @param object JSON object to mutate.
+   * @param members Member names to inspect.
+   */
+  void erase_null_members(nlohmann::json &object, std::initializer_list<const char *> members) {
+    for (const char *member : members) {
+      if (object.contains(member) && object[member].is_null()) {
+        object.erase(member);
+      }
+    }
+  }
+
+  /**
+   * @brief Drop empty or invalid prep-cmd arrays and null prep-command members.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_prep_cmd_field(nlohmann::json &input_tree) {
+    if (!input_tree.contains("prep-cmd")) {
+      return;
+    }
+    if (!input_tree["prep-cmd"].is_array() || input_tree["prep-cmd"].empty()) {
+      input_tree.erase("prep-cmd");
+      return;
+    }
+
+    for (auto &cmd : input_tree["prep-cmd"]) {
+      if (!cmd.is_object()) {
+        continue;
+      }
+      erase_null_members(cmd, {"do", "undo", "elevated"});
+    }
+  }
+
+  /**
+   * @brief Drop empty or invalid detached command arrays.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_detached_field(nlohmann::json &input_tree) {
+    if (!input_tree.contains("detached")) {
+      return;
+    }
+    if (!input_tree["detached"].is_array() || input_tree["detached"].empty()) {
+      input_tree.erase("detached");
+    }
+  }
+
+  /**
+   * @brief Trim cover paths and omit missing, non-string, empty, or whitespace-only values.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_image_path_field(nlohmann::json &input_tree) {
+    std::string image_path;
+    if (input_tree.contains("image-path") && input_tree["image-path"].is_string()) {
+      image_path = input_tree["image-path"].get<std::string>();
+    }
+    boost::trim(image_path);
+    if (image_path.empty()) {
+      input_tree.erase("image-path");
+      return;
+    }
+    input_tree["image-path"] = image_path;
+  }
+
+  /**
+   * @brief Omit null optional application fields and normalize empty collections and cover paths.
+   *
+   * Required `name`/`index` handling stays with the caller. Explicit `false` and `0` values are kept.
+   * Null `do`, `undo`, and `elevated` members are removed from preparation-command objects.
+   * Missing, non-string, empty, or whitespace-only image-path values are omitted from the saved
+   * application. Nonempty string values are trimmed before saving.
+   *
+   * @param input_tree Application JSON from the save request, mutated in place.
+   */
+  void normalize_optional_app_fields(nlohmann::json &input_tree) {
+    erase_null_members(input_tree, {
+                                     "prep-cmd",
+                                     "detached",
+                                     "exclude-global-prep-cmd",
+                                     "elevated",
+                                     "auto-detach",
+                                     "wait-all",
+                                     "exit-timeout",
+                                     "cmd",
+                                     "output",
+                                     "working-dir",
+                                     "image-path",
+                                   });
+    normalize_prep_cmd_field(input_tree);
+    normalize_detached_field(input_tree);
+    normalize_image_path_field(input_tree);
+  }
+
+  /**
    * @brief Save an application. To save a new application, the index must be `-1`. To update an existing application, you must provide the current index of the application.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1164,6 +1337,10 @@ namespace confighttp {
    * }
    * @endcode
    *
+   * Missing, non-string, empty, or whitespace-only image-path values are omitted
+   * from the saved application. Nonempty string values are trimmed before saving.
+   * Null optional fields are omitted before persistence; explicit `false` and `0` are preserved.
+   *
    * @api_examples{/api/apps|:| POST|:| {"name":"Hello, World!","index":-1}}
    */
   void saveApp(const resp_https_t &response, const req_https_t &request) {
@@ -1191,13 +1368,7 @@ namespace confighttp {
       BOOST_LOG(info) << file;
       nlohmann::json file_tree = nlohmann::json::parse(file);
 
-      if (input_tree["prep-cmd"].empty()) {
-        input_tree.erase("prep-cmd");
-      }
-
-      if (input_tree["detached"].empty()) {
-        input_tree.erase("detached");
-      }
+      normalize_optional_app_fields(input_tree);
 
       auto &apps_node = file_tree["apps"];
       int index = input_tree["index"].get<int>();  // this will intentionally cause an exception if the provided value is the wrong type
@@ -1466,6 +1637,28 @@ namespace confighttp {
   }
 
   /**
+   * @brief List detected audio sink identifiers and display names for the configuration page.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/audio-sinks|:| GET|:| null}
+   */
+  void getAudioSinks(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+    const auto sinks = platf::audio_sinks();
+    nlohmann::json output_tree;
+    output_tree["status"] = sinks.has_value();
+    if (sinks) {
+      output_tree["sinks"] = *sinks;
+    }
+    send_response(response, output_tree);
+  }
+
+  /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1490,6 +1683,12 @@ namespace confighttp {
       output_tree[name] = std::move(value);
     }
 
+    // Prebuilt Web UI assets can be shared by packages with different update defaults.
+    output_tree["update_defaults"] = {
+      {"source", config::update_defaults::source},
+      {"check_command", config::update_defaults::check_command},
+      {"command", config::update_defaults::command}
+    };
     send_response(response, output_tree);
   }
 
@@ -1549,7 +1748,7 @@ namespace confighttp {
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
       for (const auto &[k, v] : input_tree.items()) {
-        if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
+        if (k == "update_defaults" || v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
           continue;
         }
 
@@ -2448,18 +2647,7 @@ namespace confighttp {
     }
   }
 
-  /**
-   * @brief Start the HTTPS configuration server.
-   */
-  void start() {
-    platf::set_thread_name("confighttp");
-    const auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-
-    const auto port_https = net::map_port(PORT_HTTPS);
-    const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
-
-    https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
-
+  void register_web_ui_routes(https_server_t &server) {
     // Helper to create SPA entry handlers without repeating the signature
     auto page_handler = [](bool require_auth = true, bool redirect_if_username = false) {
       return [require_auth, redirect_if_username](const resp_https_t &response, const req_https_t &request) {
@@ -2479,43 +2667,59 @@ namespace confighttp {
     server.default_resource["GET"] = getFallbackPage;
 
     // Public SPA routes with authentication behavior that differs from the default fallback
-    server.resource["^/logout/?$"]["GET"] = page_handler(false);
-    server.resource["^/welcome/?$"]["GET"] = page_handler(false, true);
+    server.resource[web_ui_route("^/logout/?$")]["GET"] = page_handler(false);
+    server.resource[web_ui_route("^/welcome/?$")]["GET"] = page_handler(false, true);
 
     // rest api
-    server.resource["^/api/browse$"]["GET"] = browseDirectory;
-    server.resource["^/api/apps$"]["GET"] = getApps;
-    server.resource["^/api/apps$"]["POST"] = saveApp;
-    server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
-    server.resource["^/api/apps/close$"]["POST"] = closeApp;
-    server.resource["^/api/clients/list$"]["GET"] = getClients;
-    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
-    server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
-    server.resource["^/api/clients/update$"]["POST"] = updateClient;
-    server.resource["^/api/config$"]["GET"] = getConfig;
-    server.resource["^/api/config$"]["POST"] = saveConfig;
-    server.resource["^/api/configLocale$"]["GET"] = getLocale;
-    server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
-    server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
-    server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
-    server.resource["^/api/password$"]["POST"] = savePassword;
-    server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
-    server.resource["^/api/pin$"]["GET"] = getPendingPairings;
-    server.resource["^/api/pin$"]["POST"] = savePin;
-    server.resource["^/api/logs$"]["GET"] = getLogs;
-    server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
-    server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
-    server.resource["^/api/restart$"]["POST"] = restart;
-    server.resource["^/api/permissions$"]["GET"] = getPermissions;
-    server.resource["^/api/permissions/request$"]["POST"] = requestPermission;
-    server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
-    server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
-    server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
+    server.resource[web_ui_route("^/api/browse$")]["GET"] = browseDirectory;
+    server.resource[web_ui_route("^/api/apps$")]["GET"] = getApps;
+    server.resource[web_ui_route("^/api/apps$")]["POST"] = saveApp;
+    server.resource[web_ui_route("^/api/apps/([0-9]+)$")]["DELETE"] = deleteApp;
+    server.resource[web_ui_route("^/api/apps/close$")]["POST"] = closeApp;
+    server.resource[web_ui_route("^/api/clients/list$")]["GET"] = getClients;
+    server.resource[web_ui_route("^/api/clients/unpair$")]["POST"] = unpair;
+    server.resource[web_ui_route("^/api/clients/unpair-all$")]["POST"] = unpairAll;
+    server.resource[web_ui_route("^/api/clients/update$")]["POST"] = updateClient;
+    server.resource[web_ui_route("^/api/audio-sinks$")]["GET"] = getAudioSinks;
+    server.resource[web_ui_route("^/api/config$")]["GET"] = getConfig;
+    server.resource[web_ui_route("^/api/config$")]["POST"] = saveConfig;
+    server.resource[web_ui_route("^/api/configLocale$")]["GET"] = getLocale;
+    server.resource[web_ui_route("^/api/covers/([0-9]+)$")]["GET"] = getCover;
+    server.resource[web_ui_route("^/api/covers/upload$")]["POST"] = uploadCover;
+    server.resource[web_ui_route("^/api/csrf-token$")]["GET"] = getCSRFToken;
+    server.resource[web_ui_route("^/api/password$")]["POST"] = savePassword;
+    server.resource[web_ui_route("^/api/pin$")]["DELETE"] = cancelPairing;
+    server.resource[web_ui_route("^/api/pin$")]["GET"] = getPendingPairings;
+    server.resource[web_ui_route("^/api/pin$")]["POST"] = savePin;
+    server.resource[web_ui_route("^/api/logs$")]["GET"] = getLogs;
+    server.resource[web_ui_route("^/api/reset-display-device-persistence$")]["POST"] = resetDisplayDevicePersistence;
+    server.resource[web_ui_route("^/api/reset-portal-token$")]["POST"] = resetPortalToken;
+    server.resource[web_ui_route("^/api/restart$")]["POST"] = restart;
+    server.resource[web_ui_route("^/api/permissions$")]["GET"] = getPermissions;
+    server.resource[web_ui_route("^/api/permissions/request$")]["POST"] = requestPermission;
+    server.resource[web_ui_route("^/api/virtual-input/license$")]["GET"] = getVirtualInputLicense;
+    server.resource[web_ui_route("^/api/virtual-input/license$")]["POST"] = updateVirtualInputLicense;
+    server.resource[web_ui_route("^/api/virtual-input/status$")]["GET"] = getVirtualInputStatus;
 
     // static/dynamic resources
-    server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
-    server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
-    server.resource["^/assets\\/.+$"]["GET"] = getAsset;
+    server.resource[web_ui_route("^/images/sunshine.ico$")]["GET"] = getFaviconImage;
+    server.resource[web_ui_route("^/images/logo-sunshine-45.png$")]["GET"] = getSunshineLogoImage;
+    server.resource[web_ui_route("^/assets\\/.+$")]["GET"] = getAsset;
+  }
+
+  /**
+   * @brief Start the HTTPS configuration server.
+   */
+  void start() {
+    platf::set_thread_name("confighttp");
+    const auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+
+    const auto port_https = net::map_port(PORT_HTTPS);
+    const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+
+    https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
+
+    register_web_ui_routes(server);
 
     server.config.reuse_address = true;
     server.config.address = net::get_bind_address(address_family);

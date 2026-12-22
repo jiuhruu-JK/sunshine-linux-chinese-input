@@ -3,7 +3,11 @@
 # Don't make changes to this file in this repo as they will be overwritten with changes made to the same file in
 # the above-mentioned repo.
 
+<<<<<<< HEAD:third-party/libvirtualhid/third-party/dockle/.github/workflows/_update-npm.yml
 # To use, add the `npm-pkg` repository label to identify repositories that should trigger this workflow.
+=======
+# To use, select `pacman` in the `workflow_profiles` repository custom property.
+>>>>>>> v2026.1222.2918:.github/workflows/_update-pacman-repo.yml
 
 # Update NPM packages on release events.
 
@@ -20,10 +24,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+<<<<<<< HEAD:third-party/libvirtualhid/third-party/dockle/.github/workflows/_update-npm.yml
   update-npm:
     name: Update NPM
     uses: LizardByte/.github/.github/workflows/__call-update-npm.yml@master
     if: github.repository_owner == 'LizardByte'
+=======
+  update-pacman-repo:
+    name: Update pacman repo
+    uses: LizardByte/.github/.github/workflows/__call-update-pacman-repo.yml@master
+>>>>>>> v2026.1222.2918:.github/workflows/_update-pacman-repo.yml
     permissions:
       contents: read
       id-token: write  # required for provenance and OIDC
