@@ -1030,7 +1030,28 @@ private:
                                       text.size());
             return false; // 不发给旧焦点窗口
         }
-        ic->commitString(text); // 公开 API，走标准文字提交路径
+        // 同焦点增量去重：手机语音输入把「整段累积文本」整段发来，
+        // 原样提交会滚雪球。新文本以上次提交内容为前缀时只提交新增后缀；
+        // 与上次完全相同（纯重发）则无需再提交。不同 IC（换了窗口/应用）
+        // 一律整段提交，不做去重，避免跨应用串扰。
+        std::string toCommit = text;
+        if (ic->uuid() == lastCommitIcUuid_ &&
+            text.size() >= lastCommittedText_.size() &&
+            text.compare(0, lastCommittedText_.size(), lastCommittedText_) == 0) {
+            toCommit = text.substr(lastCommittedText_.size());
+        }
+        if (toCommit.empty()) {
+            // 整段与上次提交内容一致：文字已在窗口里，不重复上屏。
+            lastCommitIcUuid_ = ic->uuid();
+            lastCommittedText_ = text;
+            FCITX_LOGC(sunshine_input_log, Info)
+                << "duplicate full resend, nothing to commit (seq="
+                << currentSeq_ << ")";
+            return true;
+        }
+        ic->commitString(toCommit); // 公开 API，走标准文字提交路径
+        lastCommitIcUuid_ = ic->uuid();
+        lastCommittedText_ = text;
         try {
             FCITX_LOGC(sunshine_input_log, Info)
                 << "committed " << text.size() << " bytes to focused IC";
@@ -1088,6 +1109,11 @@ private:
     uint64_t committedTotal_ = 0;
     uint64_t rejectedTotal_ = 0;
     uint64_t drainedTotal_ = 0;
+    // 同焦点增量去重：手机语音输入每次发来的是「整段累积文本」而不是增量，
+    // 原样提交会让窗口里的文字滚雪球式重复。记录上次提交到的 IC 与全文，
+    // 新文本以其为前缀时只提交新增后缀；整段与上次完全相同则不提交。
+    std::array<uint8_t, 16> lastCommitIcUuid_{};
+    std::string lastCommittedText_;
     int lastAcceptErrno_ = 0;
     uint64_t suppressedAcceptErrors_ = 0;
     uint64_t suppressedDrains_ = 0;
