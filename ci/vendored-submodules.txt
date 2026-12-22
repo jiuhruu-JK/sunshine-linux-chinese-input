@@ -1,8 +1,8 @@
 13ef435901c2db762dc859a66272fe3460385c20 third-party/dockle
 546895a93a29062bb178367b46c7afb72da9881e third-party/Simple-Web-Server
 73db193f853e2ee079bf3ca8a64aa2eaf6459043 third-party/glad
-74697c75b630d7330e77250fc13cb5ea688d9479 packaging/linux/flatpak/deps/flatpak-builder-tools
 87dca625e83fd89a983e19b904e5f3a580da90d2 third-party/nvapi
+9d86d336a39b9af38b86f114b6ce5820fe260f91 packaging/linux/flatpak/deps/flatpak-builder-tools
 a2afc0430d44223c25a2ebc598000f78b338aa52 third-party/libdisplaydevice
 aeba988e0a302145eff2e70fa3e11cd98ec01f5d third-party/moonlight-common-c
 bf4fc79abc359eea5a0edec0ac6d4a2b2955f82a third-party/wlr-protocols
