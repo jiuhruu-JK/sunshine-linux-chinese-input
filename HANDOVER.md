@@ -17,10 +17,11 @@
 
 | 项 | 状态 |
 |---|---|
-| 基线 | 上游 `v2026.1018.5342`（commit `3d6e1d6`），祖先关系已接上（CI 里用 `-s ours` 接的） |
+| 基线 | 上游 `v2026.1222.2918`（commit `93cf1bca8`），祖先关系已接上（CI 里用 `-s ours` 接的）；2026-12-22 本机完成同步并推送 origin |
 | 上游同步 | `.github/workflows/sync-upstream.yml` 每日合并上游最新 tag；子模块自动重新收录 |
 | 边界门禁 | `ci/check-boundary.sh`，白名单之外有差异就失败 |
 | 云端编译 | `.github/workflows/nix-build.yml` → nix build + 单元测试 + 推 Cachix；2026-10-22 已跑通（17 个用例通过，产物可从 Cachix 拉到） |
+| 本机编译 | 2026-12-22 在 jkpc（Ubuntu 26.04）本地源码构建并安装到 `/usr/local`（见第 5 节第 1 条） |
 | Nix 包 | `sunshine-cn-input`、`fcitx5-sunshine-input`、`sunshine-cn-input-tests` |
 | 收录的第三方 | 按上游指定提交原样收录，清单见 `ci/vendored-submodules.txt` |
 
@@ -70,8 +71,35 @@ tests/unit/platform/linux/test_input_method.cpp
 
 ## 5. 待办
 
-1. **本机零编译。** 编译只在云端 CI 跑（见仓库根目录的 `AGENTS.md`）。
-   本机要验证行为，先 `nix build` 拉云端产物（CI 已把三个包推到 Cachix）。
+1. **本机源码构建（2026-12-22 已在 jkpc 跑通）。** 云端 CI 与本机构建并存；本机重建步骤：
+   ```bash
+   git clone https://github.com/jiuhruu-JK/sunshine-linux-chinese-input.git
+   cd sunshine-linux-chinese-input
+   # 版本号必须走 CI 路径传参：分支叫 main 时本地逻辑会退化成 0.0.0-<sha>-dirty，
+   # 更新检查器永远认为落后。BRANCH+BUILD_VERSION 双变量缺一不可。
+   BRANCH=main BUILD_VERSION=v2026.1222.2918 \
+     cmake -B build -DCMAKE_BUILD_TYPE=Release \
+       -DSUNSHINE_ENABLE_CUDA=OFF -DSUNSHINE_BUILD_TESTS=OFF
+   cmake --build build -j$(nproc)
+   sudo cmake --install build          # pkexec 弹窗，别用 sudo
+   cmake -B build-plugin -S fcitx5-plugin && cmake --build build-plugin
+   sudo cp build-plugin/libsunshineinput.so /usr/lib/x86_64-linux-gnu/fcitx5/
+   sudo cp fcitx5-plugin/sunshineinput.conf /usr/share/fcitx5/addon/
+   ```
+   Ubuntu 26.04 依赖（apt install）：libpulse-dev libxkbcommon-dev libcurl4-openssl-dev
+   libboost-all-dev qt6-base-dev libfcitx5core-dev libfcitx5utils-dev
+   extra-cmake-modules libwayland-dev libgles2-mesa-dev libegl1-mesa-dev
+   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+   libva-dev libdrm-dev libnuma-dev libcap-dev libsystemd-dev libudev-dev
+   pkg-config libminiupnpc-dev glslc libpipewire-0.3-dev python3-jinja2
+   libgbm-dev libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-randr0-dev
+   libxcb-cursor-dev libx11-dev libxext-dev libxfixes-dev libxrandr-dev
+   libxi-dev libxss-dev libicu-dev。pkg-config 查不到 fcitx5-core（.pc 名是
+   Fcitx5Core）与 boost（无 .pc）属正常，find_package 不受影响。
+   **装完插件后不要自己 pkill/nohup 重启 fcitx5**——KDE Wayland 下 fcitx5 必须
+   由 KWin 经 `fcitx5-wayland-launcher` 拉起才有协议（protocol: 1）；手动实例
+   protocol: 0，Wayland 原生应用输入全断。正确重载方式见
+   `~/.config/FCITX5-WAYLAND-交接.md`（注销重登，或 KWin 虚拟键盘 toggle）。
 2. **桌面侧不用配合任何设置。** 文本桥与 KWin 的虚拟键盘开关无关；
    本方案也不去动 fcitx5 进程与 KWin 的 VirtualKeyboard 开关。
    KDE Plasma 6 Wayland 上，社区标准做法是「虚拟键盘 = Fcitx 5」（由 KWin 拉起
@@ -83,3 +111,13 @@ tests/unit/platform/linux/test_input_method.cpp
    `systemctl --user restart sunshine`。
 4. **同步上游后如果白名单文件冲突**，流水线会失败，等人工合并；
    子模块升级由 `ci/vendor-submodules.sh` 自动重新收录。
+5. **手机语音输入会发「整段累积文本」而不是增量**（Moonlight 客户端语音
+   输入的固有行为）。插件 2026-12-22 已加同焦点增量去重：新文本以上次
+   提交内容为前缀时只提交新增后缀，整段与上次完全相同则不提交；换焦点
+   （uuid 变）一律整段提交，避免跨应用串扰。若再遇重复上屏，先查
+   `lastCommitIcUuid_` 逻辑有没有被上游合并冲掉。
+6. **插件 .so 不受包管理器管辖**：`libsunshineinput.so` 与系统 fcitx5
+   ABI 强耦合（依赖 `libFcitx5Core.so.7`），apt 升级 fcitx5 时它不会
+   自动重建。soname 若 bump，插件会静默加载失败（OnDemand=False 意味着
+   每次启动都白试一次，但不拖垮 fcitx5）。升级 fcitx5 后要手动重编插件：
+   依赖头文件变化通常直接编译报错，按报错补 apt 包即可。
